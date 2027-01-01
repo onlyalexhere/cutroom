@@ -1,5 +1,6 @@
 import { captionFonts, captionEntries, captionExits, captionLooks, captionDefaults, maxCaptions, maxCaptionSize, characters, captionAppearance, captionStyleAt, electricPath } from './captions.mjs';
 import { createEffectsPreview } from './effects-preview.mjs';
+import { motionPresets, needsNext } from './motion.mjs';
 import { effectTypes, maxEffectTracks, maxEffects, minEffectDuration, maxEffectTime, orderedEffects, resolveZoomHolds, effectDefaults, impactEffects } from './effects.mjs';
 import { videoLayout, visibleClip, addVideoTrack, flattenVideo } from './video-layout.mjs';
 import { musicTracks, findMusic, duplicateItem, syncGroup, lockSync, syncLockViolation } from './timeline-edit.mjs';
@@ -1344,6 +1345,7 @@ function refreshControls() {
   $('delete').disabled = !selection;
   $('duplicate').disabled = !selection || (selectedEffect() && previewEffects.length >= maxEffects)
     || (selectedCaption() && project.captions.length >= maxCaptions);
+  $('motion-open').disabled = !motionSelection();
   $('add-effect').disabled = !duration || previewEffects.length >= maxEffects;
   $('add-effect-track').disabled = (project.effectTracks || 0) >= maxEffectTracks;
   const group = syncGroup(project, selection);
@@ -2274,6 +2276,87 @@ $('add-effect-track').addEventListener('click', () => {
     $('effect-lane').closest('.track-area').scrollTop = 0;
   }
 });
+
+const motionDialog = $('motion-dialog');
+const motionPicker = $('motion-type');
+for (const [key, [title]] of Object.entries(motionPresets)) {
+  motionPicker.add(new Option(title, key));
+}
+
+function motionSelection() {
+  return timeline.find(clip => clip.id === selection);
+}
+
+function describeMotion() {
+  const clip = motionSelection();
+  const cut = needsNext(motionPicker.value);
+  const next = clip && visibleClip(timeline, clip.finish);
+  const missing = cut && (!next || Math.abs(next.position - clip.finish) > .00001);
+  $('motion-apply').disabled = !clip || missing || clip.length < .1;
+  $('motion-help').textContent = !clip ? 'Select a video clip.' : clip.length < .1
+    ? 'Choose a clip at least 0.1 seconds long.' : missing
+    ? 'Select the clip immediately before a cut.' : motionPresets[motionPicker.value][1];
+}
+
+motionPicker.onchange = describeMotion;
+$('motion-strength').oninput = event => { $('motion-value').textContent = event.target.value + '%'; };
+$('motion-open').onclick = () => {
+  pause();
+  const clip = motionSelection();
+  if (!clip) return notify('Select a video clip first.');
+  $('motion-restore').hidden = !library[clip.motionOriginal?.assetId];
+  $('motion-status').textContent = '';
+  describeMotion();
+  motionDialog.showModal();
+};
+
+$('motion-restore').onclick = () => {
+  const clip = motionSelection();
+  const original = clip?.motionOriginal;
+  if (!original || !library[original.assetId]) return;
+  commit(edit => {
+    const target = edit.clips.find(item => item.id === clip.id);
+    Object.assign(target, original);
+    delete target.motionOriginal;
+  }, {time:clip.position});
+  motionDialog.close();
+};
+
+$('motion-apply').onclick = async () => {
+  const clip = motionSelection();
+  if (!clip) return;
+  const snapshot = JSON.stringify(project);
+  const type = motionPicker.value;
+  const next = visibleClip(timeline, clip.finish);
+  const input = {assetId:clip.assetId, start:clip.start, end:clip.end};
+  const controls = motionDialog.querySelectorAll('button, input, select');
+  controls.forEach(control => { control.disabled = true; });
+  motionDialog.oncancel = event => event.preventDefault();
+  $('motion-status').textContent = 'Rendering a copy…';
+  try {
+    const asset = await responseJson(await fetch('/api/motion', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({...input, type, amount:Number($('motion-strength').value)/100,
+        next:next && {assetId:next.assetId,start:next.start}}),
+    }));
+    if (snapshot !== JSON.stringify(project)) throw new Error('Edit changed. Select the clip again.');
+    if (asset.duration + .00001 < clip.length) throw new Error('Rendered clip is too short.');
+    library[asset.id] = asset;
+    if (commit(edit => {
+      const target = edit.clips.find(item => item.id === clip.id);
+      target.motionOriginal ||= input;
+      Object.assign(target, {assetId:asset.id, start:0, end:clip.length});
+    }, {time:clip.position, selection:clip.id})) {
+      motionDialog.close();
+      notify(motionPresets[type][0] + ' applied. Use Motion to restore the source.');
+    }
+  } catch (error) {
+    $('motion-status').textContent = error.message;
+  } finally {
+    controls.forEach(control => { control.disabled = false; });
+    motionDialog.oncancel = null;
+  }
+};
 
 $('add-effect').addEventListener('click', () => {
   pause();

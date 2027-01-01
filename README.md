@@ -25,3 +25,15 @@ Run these commands from the Cutroom folder.
 
 - **Automatic captions** require `whisper-cli` and a Whisper `ggml-small.bin` model in `.data/captions/`. Cutroom looks for the executable at `/opt/homebrew/bin/whisper-cli` by default. Set `CUTROOM_WHISPER` to its absolute path if installed elsewhere.
 - **Song alignment and AI cleanup** require Python 3.13. Run `sh ai/setup.sh` to install their Python dependencies and download the cleanup model weights.
+
+## Clip motion
+
+Select a video clip in the timeline and choose **Motion**. Pick a preset, set its strength and click **Apply**. Cutroom renders a new media asset locally with FFmpeg. The original stays in the library. **Motion → Restore source** returns to the original selection and its in and out points. Undo reverses one operation.
+
+- **Speed ramp**, **Rush in**, **Pull back** and **Beat punch** change the speed of the picture while keeping the clip length and audio timing fixed.
+- **Echo in** and **Echo out** combine a moving crop with a short trail.
+- **Split shutter**, **Whip pan** and **Film burn** go on the outgoing clip. Place another visible clip immediately after it. Cutroom uses up to 0.36 seconds before the incoming clip’s in point, holding its first frame when there is no lead-in.
+
+Motion renders at 30 fps and retains the selected clip’s colour adjustments on the timeline. Transition frames are part of the outgoing copy and use its grade. After replacing or trimming the incoming shot, restore and reapply the transition to update it.
+
+Run the motion tests with `node --test test/motion.test.mjs` with FFmpeg on PATH.

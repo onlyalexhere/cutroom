@@ -93,6 +93,7 @@
         <button type="button" id="song-tools" class="button secondary">♫ Align / Auto cut</button>
         <button type="button" id="add-effect-track" class="button secondary">+ FX track</button>
         <button type="button" id="caption-tools" class="button secondary">Captions</button>
+        <button type="button" id="motion-open" class="button secondary">Motion</button>
         <button type="button" id="add-effect" class="button secondary">+ Effect</button>
         <div class="toolbar-tools">
           <button type="button" class="icon-button" id="undo" title="Undo (⌘Z)" aria-label="Undo" disabled>↶</button>
@@ -191,6 +192,26 @@
       <ol id="caption-generated-list"></ol>
       <button type="button" id="caption-insert" class="button primary">Add draft captions</button>
     </div>
+  </dialog>
+
+  <dialog id="motion-dialog" aria-labelledby="motion-title">
+    <form method="dialog">
+      <h2 id="motion-title">Clip motion</h2>
+      <div class="effect-fields">
+        <label>Preset <select id="motion-type"></select></label>
+        <p id="motion-help"></p>
+        <label>Strength <output id="motion-value">70%</output>
+          <input id="motion-strength" type="range" min="10" max="100" step="5" value="70">
+        </label>
+      </div>
+      <p>Creates a video copy. Timing, audio and colour settings stay in place.</p>
+      <p id="motion-status" role="status"></p>
+      <div class="dialog-actions">
+        <button type="button" id="motion-restore" class="button secondary">Restore source</button>
+        <button class="button secondary">Cancel</button>
+        <button type="button" id="motion-apply" class="button primary">Apply</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="effect-dialog" aria-labelledby="effect-title">
