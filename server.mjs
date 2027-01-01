@@ -1,3 +1,4 @@
+import { motionPresets, needsNext, motionFilter } from './public/motion.mjs';
 import { captionDefaults, captionFonts, captionEntries, captionExits, captionLooks, characters, maxCaptions, maxCaptionSize } from './public/captions.mjs';
 import { effectTypes, maxEffectTracks, maxEffects, minEffectDuration, maxEffectTime, resolveZoomHolds, exportEffectFilters } from './public/effects.mjs';
 import { flattenVideo } from './public/video-layout.mjs';
@@ -50,6 +51,7 @@ const staticFiles = new Map([
   ['/timeline-edit.mjs', ['timeline-edit.mjs', 'text/javascript; charset=utf-8']],
   ['/effects-preview.mjs', ['effects-preview.mjs', 'text/javascript; charset=utf-8']],
   ['/captions.mjs', ['captions.mjs', 'text/javascript; charset=utf-8']],
+  ['/motion.mjs', ['motion.mjs', 'text/javascript; charset=utf-8']],
   ['/effects.mjs', ['effects.mjs', 'text/javascript; charset=utf-8']],
   ['/video-layout.mjs', ['video-layout.mjs', 'text/javascript; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
@@ -155,6 +157,42 @@ async function importMedia(request) {
     });
     await pipeline(request, limit, createWriteStream(source, { flags: 'wx' }));
     return await prepareMedia(id, name);
+  } catch (error) {
+    await rm(dir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function renderMotion(payload) {
+  const { type, amount, start, end } = payload;
+  if (!Object.hasOwn(motionPresets, type)) throw new RequestError(400, 'Choose a motion preset.');
+  numberIn(amount, .1, 1, 'Motion strength');
+  const source = await getAsset(payload.assetId);
+  if (source.kind !== 'video') throw new RequestError(400, 'Select a video clip.');
+  numberIn(start, 0, source.duration, 'Clip start');
+  numberIn(end, start + .1, source.duration + .00001, 'Clip end');
+  const duration = end - start;
+  const args = ['-ss', seconds(start), '-t', seconds(duration), '-i', original(source)];
+  if (needsNext(type)) {
+    const next = await getAsset(payload.next?.assetId);
+    if (next.kind !== 'video') throw new RequestError(400, 'Choose a cut between video clips.');
+    const cut = numberIn(payload.next.start, 0, next.duration, 'Next in point');
+    const lead = Math.min(duration * .6, .36);
+    // With no pre-roll, hold the first frame instead of playing the next shot twice.
+    const handle = Math.min(cut, lead);
+    args.push('-ss', seconds(cut - handle), '-t', seconds(Math.max(.04, handle)), '-i', original(next));
+  }
+  const id = randomUUID();
+  const dir = join(libraryDir, id);
+  const even = value => Math.max(2, Math.round(value / 2) * 2);
+  const graph = motionFilter(type, duration, even(source.width), even(source.height), amount);
+  await mkdir(dir);
+  try {
+    await ffmpeg([...args, '-filter_complex_threads', '2', '-filter_complex', graph,
+      '-map', '[out]', '-map', '0:a:0?', '-c:v', 'libx264', '-preset', 'veryfast',
+      '-crf', '16', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
+      '-f', 'mp4', join(dir, 'source')]);
+    return await prepareMedia(id, motionPresets[type][0] + ' – ' + source.name);
   } catch (error) {
     await rm(dir, { recursive: true, force: true });
     throw error;
@@ -839,6 +877,7 @@ const server = createServer(async (request, response) => {
     if (request.method === 'POST') {
       const origin = request.headers.origin;
       if (origin && origin !== 'http://' + host) throw new RequestError(403, 'This request did not come from Cutroom.');
+      if (path === '/api/motion') return json(response, 201, await renderMotion(await readJson(request)));
       if (path === '/api/align') {
         const payload = await readJson(request);
         const song = await getAsset(payload.assetId);
