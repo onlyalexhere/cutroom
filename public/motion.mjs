@@ -61,3 +61,48 @@ export function motionFilter(type, seconds, width, height, amount) {
   const trail = type.startsWith('echo') ? `,tmix=frames=4:weights='1 1 2 6':enable='${type === 'echoIn' ? 'gt(t,'+(seconds-window)+')' : 'lt(t,'+window+')'}'` : '';
   return `${retimed},${zoom('1+'+amount+'*('+z+')')}${trail},${end}`;
 }
+
+// Earlier renders have only a preset label and the original source range.
+// Their edit handles are part of the rendered asset, unlike Motion exports.
+export function transitionRegions(clips, labelFor) {
+  const regions = [];
+  for (const clip of clips) {
+    if (!clip.motionOriginal) continue;
+    const label = labelFor(clip);
+    const preset = label.split(' + ').reverse().find(name =>
+      ['Rush in','Pull back','Echo in','Echo out','Split shutter','Whip pan','Film burn'].includes(name));
+    if (!preset) continue;
+    const pair = clips.find(other => other.id === clip.motionPair && other.motionPair === clip.id);
+    const joined = pair && pair.track === clip.track &&
+      Math.abs(Math.max(pair.position, clip.position) - Math.min(pair.finish, clip.finish)) < .001;
+    if (joined && pair.position < clip.position) continue;
+    const incoming = pair ? pair.position < clip.position : ['Pull back','Echo out'].includes(preset);
+    const original = clip.motionOriginal;
+    const legacy = !clip.motionRange && original.start > 0 && clip.start >= original.start;
+    const from = clip.motionRange?.start ?? (legacy ? original.start : 0);
+    const to = clip.motionRange?.end ?? (from + original.end - original.start);
+    const span = pair ? (preset === 'Film burn' ? .22 : .15)
+      : legacy ? ({'Split shutter':.30, 'Echo in':.26, 'Echo out':.30}[preset] ?? .35)
+      : Math.min((to - from) * .6, .36);
+    const origin = clip.position - clip.start;
+    const start = Math.max(clip.position, origin + (incoming ? from : to - span));
+    const end = joined ? Math.min(pair.finish, pair.position + span)
+      : Math.min(clip.finish, origin + (incoming ? from + span : to));
+    if (end > start + .00001) regions.push({id:'transition:' + clip.id, clip, label, start, end, incoming, joined});
+  }
+  return regions.sort((a,b) => a.start - b.start);
+}
+
+// Translate trims on a rendered asset back into source coordinates.
+export function restoreMotionSource(target) {
+  const original = target.motionOriginal;
+  const offset = target.motionRange ? original.start - target.motionRange.start
+    : target.start >= original.start ? 0 : original.start;
+  target.assetId = original.assetId;
+  target.start += offset;
+  target.end += offset;
+  delete target.motionOriginal;
+  delete target.motionRange;
+  delete target.motionLabel;
+  delete target.motionPair;
+}
