@@ -1,6 +1,6 @@
 import { captionFonts, captionEntries, captionExits, captionLooks, captionDefaults, maxCaptions, maxCaptionSize, characters, captionAppearance, captionStyleAt, electricPath } from './captions.mjs';
 import { createEffectsPreview } from './effects-preview.mjs';
-import { motionPresets, needsNext } from './motion.mjs';
+import { motionPresets, needsNext, transitionRegions, restoreMotionSource } from './motion.mjs';
 import { effectTypes, maxEffectTracks, maxEffects, minEffectDuration, maxEffectTime, orderedEffects, resolveZoomHolds, effectDefaults, impactEffects } from './effects.mjs';
 import { videoLayout, visibleClip, addVideoTrack, flattenVideo } from './video-layout.mjs';
 import { musicTracks, findMusic, duplicateItem, syncGroup, lockSync, syncLockViolation } from './timeline-edit.mjs';
@@ -262,6 +262,9 @@ function navigateHistory(from, to) {
   save();
 }
 
+let transitions = [];
+const selectedTransition = () => transitions.find(item => item.id === selection);
+
 function rebuildTimeline() {
   timeline = videoLayout(project).map(clip => ({ ...clip, grade: normalizeGrade(clip.grade) }));
   duration = Math.max(0, ...timeline.map(clip => clip.finish));
@@ -270,7 +273,8 @@ function rebuildTimeline() {
     ? resolveZoomHolds(previewEffects, flattenVideo(project)) : previewEffects;
   playhead = clamp(playhead, 0, duration);
   extent = Math.max(10, duration * 1.035, ...previewEffects.map(effect => effect.end * 1.035), ...(project.captions || []).map(cue => cue.end * 1.035), ...musicTracks(project).map(track => (track.offset + track.end - track.start) * 1.035));
-  if (selection && !selectedCaption() && !selectedEffect() && !findMusic(project, selection) && !timeline.some(clip => clip.id === selection)) selection = null;
+  transitions = transitionRegions(timeline, appliedMotion);
+  if (selection && !selectedTransition() && !selectedCaption() && !selectedEffect() && !findMusic(project, selection) && !timeline.some(clip => clip.id === selection)) selection = null;
 }
 
 function segmentAt(time) {
@@ -322,6 +326,8 @@ function split() {
 }
 
 function removeSelected() {
+  const transition = selectedTransition();
+  if (transition) return restoreClipMotion(transition.clip);
   if (!selection) return;
   if (selectedCaption()) {
     commit(edit => { edit.captions = edit.captions.filter(cue => cue.id !== selection); }, {selection: null});
@@ -336,6 +342,7 @@ function removeSelected() {
     return;
   }
   const index = project.clips.findIndex(clip => clip.id === selection);
+  if (index < 0) return;
   const next = project.clips[index + 1] || project.clips[index - 1];
   commit(edit => { edit.clips.splice(index, 1); }, { selection: next?.id || null });
 }
@@ -364,6 +371,9 @@ function select(id) {
   if (id === selection) return;
   gradeDraft = null;
   selection = id;
+  for (const block of $('transition-lane').children) {
+    block.setAttribute('aria-pressed', String(block.dataset.transition === id));
+  }
   syncGradePreview();
   document.querySelectorAll('.clip').forEach(node => {
     const selected = node.dataset.clip === id;
@@ -471,6 +481,13 @@ function createClipNode(id, asset, start, length, audioClip = false) {
   body.title = asset.name + (audioClip ? '' : ' · Drag to rearrange');
   body.append(element('span', 'clip-name', (syncGroup(project, id) ? '🔒 ' : '') + asset.name));
   if (!audioClip) {
+    const clip = timeline.find(item => item.id === id);
+    const names = clip && [appliedMotion(clip), ...clipEffects(clip).map(fx => effectTypes[fx.type])].filter(Boolean);
+    if (names?.length) {
+      body.append(element('span', 'clip-fx-badge', 'FX'));
+      body.title = names.join(' · ') + ' — Select to manage in Inspector';
+      body.setAttribute('aria-label', body.getAttribute('aria-label') + ', effects: ' + names.join(', '));
+    }
     body.append(element('span', 'clip-length', timecode(length)));
     if (asset.hasStill) body.style.setProperty('--still', 'url(' + mediaUrl(asset, 'still') + ')');
   }
@@ -507,10 +524,43 @@ function drawWaveform(canvas, asset, music, length) {
   }
 }
 
+function renderTransitions() {
+  const lane = $('transition-lane');
+  const label = $('transition-label');
+  lane.hidden = label.hidden = !transitions.length;
+  const scale = rail.clientWidth / extent || 1;
+  const rows = [];
+  lane.replaceChildren(...transitions.map(item => {
+    const title = item.label + ' · ' + timecode(item.start) + '–' + timecode(item.end);
+    const block = button('', 'transition-block', () => {
+      pause();
+      select(item.id);
+      setTime((item.start + item.end) / 2);
+    }, title);
+    block.title = title;
+    block.dataset.transition = item.id;
+    block.setAttribute('aria-pressed', String(selection === item.id));
+    // Keep short cuts clickable at overview zoom, anchored to their cut.
+    const width = Math.max(18, (item.end - item.start) * scale);
+    const extra = width - (item.end - item.start) * scale;
+    const left = Math.max(0, item.start * scale - extra * (item.joined ? .5 : item.incoming ? 0 : 1));
+    let row = rows.findIndex(end => end <= left + .01);
+    if (row < 0) row = rows.length;
+    rows[row] = left + width;
+    block.style.left = left + 'px';
+    block.style.width = width + 'px';
+    block.style.top = (row * 32 + 4) + 'px';
+    block.textContent = width < 52 ? '⋈' : item.label;
+    return block;
+  }));
+  lane.style.height = label.style.height = rows.length * 32 + 'px';
+}
+
 function renderTimeline() {
   renderRuler();
   renderCaptionLane();
   renderEffectTracks();
+  renderTransitions();
   const videoLane = $('video-lane');
   const musicLane = $('music-lane');
   const clips = timeline.map(segment => {
@@ -1235,15 +1285,76 @@ function acceptCleanup() {
   notify('Cleaned copy applied to the selected clip.');
 }
 
+function appliedMotion(clip) {
+  if (!clip?.motionOriginal) return '';
+  return clip.motionLabel || library[clip.assetId]?.name.split(' – ')[0].replace(/^\d+ - |\.mp4$/gi, '') || 'Motion';
+}
+
+function clipEffects(clip) {
+  return previewEffects.filter(fx => fx.start < clip.finish - 1e-6 && fx.end > clip.position + 1e-6);
+}
+
+function restoreClipMotion(clip) {
+  const targets = timeline.filter(item => item.id === clip.id ||
+    (clip.motionPair === item.id && item.motionPair === clip.id));
+  if (targets.some(item => !library[item.motionOriginal?.assetId])) {
+    notify('The original media is missing from this project.');
+    return false;
+  }
+  const restored = commit(edit => {
+    for (const item of targets) {
+      const target = edit.clips.find(c => c.id === item.id);
+      restoreMotionSource(target);
+    }
+  }, {time:clip.position, selection:clip.id});
+  if (restored) notify('Motion removed. Undo to bring it back.');
+  return restored;
+}
+
+function appliedPanel(clip) {
+  const label = appliedMotion(clip);
+  const effects = clipEffects(clip);
+  if (!label && !effects.length) return null;
+  const panel = inspectorSection('Applied effects');
+  if (label) {
+    panel.append(button('Remove ' + label, 'button secondary', () => restoreClipMotion(clip)));
+    if (clip.motionPair) panel.append(element('small', 'inspector-empty', 'Removes both halves of the transition.'));
+  }
+  for (const fx of effects) {
+    const row = element('div', 'applied-row');
+    const name = effectTypes[fx.type];
+    row.append(button(name + ' · ' + timecode(fx.start), 'button secondary', () => select(fx.id)),
+      button('Remove', 'button secondary', () => {
+        commit(edit => { edit.effects = edit.effects.filter(item => item.id !== fx.id); });
+      }, 'Remove ' + name + ' at ' + timecode(fx.start)));
+    panel.append(row);
+  }
+  return panel;
+}
+
 function renderInspector() {
   const segment = timeline.find(clip => clip.id === selection);
-  const tabs = segment ? [inspectorTabs()] : [];
+  const tabs = segment ? [inspectorTabs(), appliedPanel(segment)].filter(Boolean) : [];
   const inspector = $('inspector-content');
   refreshCleanupPanel = null;
   const effect = selectedEffect();
   if (focusEffectId !== effect?.id) {
     focusEffectId = null;
     previewSurface.classList.remove('pick-focus');
+  }
+  const transition = selectedTransition();
+  if (transition) {
+    const {clip, label, start, end} = transition;
+    const section = inspectorSection('Transition');
+    section.append(element('p', 'inspector-asset', label),
+      element('p', 'inspector-empty', timecode(start) + '–' + timecode(end)));
+    if (clip.motionPair) section.append(element('p', 'inspector-empty', 'Removing this restores both sides of the cut.'));
+    if (label.includes(' + ')) section.append(element('p', 'inspector-empty', 'These moves were rendered together. Removing restores the original shot.'));
+    section.append(button('Remove transition', 'button secondary', () => restoreClipMotion(clip)),
+      button('Select clip', 'button secondary', () => select(clip.id)));
+    inspector.replaceChildren(section);
+    inspector.scrollTop = 0;
+    return;
   }
   const caption = selectedCaption();
   if (caption) {
@@ -1343,7 +1454,7 @@ function refreshControls() {
   $('split').disabled = !splitCandidate() || timeline.length >= 120;
   $('join-clips').disabled = !joinCandidate();
   $('delete').disabled = !selection;
-  $('duplicate').disabled = !selection || (selectedEffect() && previewEffects.length >= maxEffects)
+  $('duplicate').disabled = !selection || !!selectedTransition() || (selectedEffect() && previewEffects.length >= maxEffects)
     || (selectedCaption() && project.captions.length >= maxCaptions);
   $('motion-open').disabled = !motionSelection();
   $('add-effect').disabled = !duration || previewEffects.length >= maxEffects;
@@ -2056,6 +2167,7 @@ $('song-apply').addEventListener('click', () => {
 });
 
 function duplicateSelected() {
+  if (selectedTransition()) return;
   const caption = selectedCaption();
   if (caption) {
     if (project.captions.length >= maxCaptions) return;
@@ -2228,6 +2340,7 @@ function effectInspector(effect) {
     if (range) updateEffect(effect.id, range);
     else notify('No nearby cut between visible clips.');
   }));
+  details.append(button('Remove effect', 'button secondary', removeSelected));
   return details;
 }
 
@@ -2312,14 +2425,7 @@ $('motion-open').onclick = () => {
 
 $('motion-restore').onclick = () => {
   const clip = motionSelection();
-  const original = clip?.motionOriginal;
-  if (!original || !library[original.assetId]) return;
-  commit(edit => {
-    const target = edit.clips.find(item => item.id === clip.id);
-    Object.assign(target, original);
-    delete target.motionOriginal;
-  }, {time:clip.position});
-  motionDialog.close();
+  if (clip && restoreClipMotion(clip)) motionDialog.close();
 };
 
 $('motion-apply').onclick = async () => {
@@ -2344,7 +2450,13 @@ $('motion-apply').onclick = async () => {
     library[asset.id] = asset;
     if (commit(edit => {
       const target = edit.clips.find(item => item.id === clip.id);
-      target.motionOriginal ||= input;
+      if (target.motionOriginal) {
+        restoreMotionSource(target);
+        target.motionOriginal = {assetId:target.assetId, start:target.start, end:target.end};
+        target.motionPair = clip.motionPair;
+      } else target.motionOriginal = input;
+      target.motionLabel = [appliedMotion(clip), motionPresets[type][0]].filter(Boolean).join(' + ');
+      target.motionRange = {start:0, end:clip.length};
       Object.assign(target, {assetId:asset.id, start:0, end:clip.length});
     }, {time:clip.position, selection:clip.id})) {
       motionDialog.close();
